@@ -1,0 +1,86 @@
+name: MED database backup
+
+# Designed for a PUBLIC repository that holds only these scripts (no app code,
+# no data), because Actions minutes are free there. The database URL and the
+# storage keys live in repository secrets, which are never shown in logs and
+# are not given to workflows triggered from forks. The backup itself is
+# encrypted to Hadi's public key before it leaves the runner, and it is NOT
+# uploaded as a GitHub artifact (artifacts of a public repo are downloadable).
+
+on:
+  schedule:
+    # 00:30 UTC = 03:30 Baghdad, every day.
+    - cron: "30 0 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # only for the monthly keep-alive commit below
+
+concurrency:
+  group: med-db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    # Only schedule and manual runs exist here; forks and pull requests
+    # cannot start this job or read its secrets.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SUPABASE_DB_URL: ${{ secrets.MED_DB_URL }}
+      BACKUP_AGE_RECIPIENT: ${{ vars.MED_BACKUP_AGE_RECIPIENT }}
+      S3_BUCKET: ${{ secrets.MED_BACKUP_S3_BUCKET }}
+      S3_ENDPOINT: ${{ secrets.MED_BACKUP_S3_ENDPOINT }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.MED_BACKUP_S3_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.MED_BACKUP_S3_SECRET }}
+      AWS_DEFAULT_REGION: ${{ vars.MED_BACKUP_S3_REGION || 'auto' }}
+      # B2 and R2 do not accept every checksum header newer AWS CLIs send.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      OUT_DIR: out
+      QUIET: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check configuration
+        run: |
+          missing=0
+          for v in SUPABASE_DB_URL BACKUP_AGE_RECIPIENT S3_BUCKET S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [ -z "${!v}" ]; then echo "::error::$v is not set"; missing=1; fi
+          done
+          exit $missing
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Install age
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq age
+
+      - name: Dump, check and encrypt
+        run: bash scripts/backup.sh
+
+      - name: Upload encrypted copy to object storage
+        run: |
+          aws s3 cp out/ "s3://$S3_BUCKET/med/" --recursive \
+            --exclude "*" --include "*.age" --include "*.sha256" \
+            --endpoint-url "$S3_ENDPOINT" --only-show-errors
+          echo "Uploaded $(ls out/*.age | wc -l) encrypted file(s)."
+
+      - name: Remove local files
+        if: always()
+        run: rm -rf out
+
+      # GitHub turns off scheduled workflows in a public repo after 60 days
+      # with no repository activity. A tiny dated commit on the 1st of each
+      # month keeps the repo active. It holds no data.
+      - name: Monthly keep-alive
+        if: github.event_name == 'schedule'
+        run: |
+          [ "$(date -u +%d)" = "01" ] || exit 0
+          date -u +%Y-%m-%d > .keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "keep-alive $(date -u +%Y-%m)" || exit 0
+          git push
